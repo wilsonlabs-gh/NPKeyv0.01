@@ -17,6 +17,7 @@ Annotated genome -> antiSMASH BGCs -> BiG-SLiCE GCF assignment -> reference comp
 See [QCinput.md](QCinput.md) for genome requirements. `tests/` holds the offline
 tests and their fixtures. Keep local inputs/reference databases in `data/` and
 outputs in `runs/`; both directories and the virtual environments are ignored by Git.
+For a step-by-step Google Colab setup, see [COLAB_RUNTIME.md](COLAB_RUNTIME.md).
 
 ## Install
 
