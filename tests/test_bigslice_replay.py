@@ -11,7 +11,8 @@ import sqlite3
 from tempfile import TemporaryDirectory
 import unittest
 
-from npkey.gcf_assignment import _read_matches
+from npkey.bigslice_results import read_matches
+from npkey.gcf_assignment import _decide
 from npkey.io_utils import checksum
 from npkey.save_results import save_results
 
@@ -40,9 +41,17 @@ class PublishedOutputTests(unittest.TestCase):
         self.database, self.evidence, self.metadata = example(self.root)
         self.model = self.evidence["provenance"]["gcf"]
 
+    def decide(self, matches):
+        """Stage 3 always records the region's verdict, so a replay must do the same."""
+        nearest = {hit["region_id"]: hit for hit in matches if hit["rank"] == 1}
+        for region in self.evidence["regions"]:
+            region["comparison_units"] = []
+            _decide(region, nearest.get(region["region_id"]), "region", None)
+        return matches
+
     def read(self, cutoff=None):
-        return _read_matches(self.database, self.evidence["regions"], self.model,
-                             self.model["cutoff"] if cutoff is None else cutoff)
+        return self.decide(read_matches(self.database, self.evidence["regions"], self.model,
+                                        self.model["cutoff"] if cutoff is None else cutoff))
 
     def test_exact_query_schema_preserves_published_values(self):
         self.assertEqual(checksum(self.database), self.metadata["query_sha256"])
@@ -84,9 +93,39 @@ class PublishedOutputTests(unittest.TestCase):
             summary = {row["region_id"]: row for row in csv.DictReader(handle)}
         for hit in self.evidence["gcf_matches"]:
             if hit["rank"] == 1:
-                self.assertEqual(float(summary[hit["region_id"]]["distance"]), hit["distance"])
+                self.assertEqual(float(summary[hit["region_id"]]["gcf_distance_lower_is_closer"]),
+                                 hit["distance"])
                 self.assertEqual(int(summary[hit["region_id"]]["nearest_gcf_id"]), hit["gcf_id"])
         self.assertEqual(checksum(self.database), before)
+
+    def test_the_published_feature_vector_is_kept_not_just_its_count(self):
+        """The real query schema, so the vector is read from published rows, not a mock."""
+        self.evidence["gcf_matches"] = self.read()
+        with closing(sqlite3.connect(self.database)) as db:
+            published = {}
+            for bgc_id, hmm_id, value in db.execute(
+                    "SELECT bgc_id, hmm_id, value FROM bgc_features WHERE value>0 "
+                    "ORDER BY bgc_id, hmm_id"):
+                published.setdefault(bgc_id, []).append((hmm_id, value))
+            filenames = dict(db.execute("SELECT id, orig_filename FROM bgc"))
+        self.assertTrue(published)
+        regions = {region["region_id"]: region for region in self.evidence["regions"]}
+        for identity, filename in filenames.items():
+            region = regions[filename.split(".region")[0]]
+            features = published.get(identity, [])
+            self.assertEqual([(entry["hmm_id"], entry["value"]) for entry in region["domain_vector"]],
+                             features)
+            self.assertEqual(region["domain_features"], len(features))
+            # Axis names come from the reference's own hmm table, which a query database lacks.
+            self.assertEqual({entry["domain"] for entry in region["domain_vector"]} - {None}, set())
+            self.assertEqual(region["gcf_status"] == "no_features", not features)
+        saved = save_results(self.evidence, self.root)
+        with closing(sqlite3.connect(saved["database"])) as db:
+            stored = db.execute("SELECT unit_id, hmm_id, value FROM unit_domains "
+                                "ORDER BY unit_id, hmm_id").fetchall()
+            scopes = db.execute("SELECT DISTINCT scope FROM gcf_matches").fetchall()
+        self.assertEqual(len(stored), sum(len(rows) for rows in published.values()))
+        self.assertEqual(scopes, [("region",)])
 
     def test_cutoff_boundary_on_a_real_fractional_distance(self):
         bgc = next(row for row in self.metadata["bgcs"] if row["has_features"] and

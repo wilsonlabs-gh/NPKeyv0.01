@@ -5,9 +5,10 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import warnings
 from unittest.mock import Mock, patch
 from zipfile import ZipFile
-from Bio import SeqIO
+from Bio import BiopythonWarning, SeqIO
 from Bio.Seq import Seq
 from Bio.SeqFeature import SeqFeature, SimpleLocation
 from Bio.SeqRecord import SeqRecord
@@ -31,7 +32,8 @@ def result_data():
     }]}
 
 
-def region_files(data):
+def region_files(data, candidates=()):
+    """`candidates`: (number, kind, start, end) cand_clusters, each with a protocluster and CDS."""
     files = {}
     for record in data["records"]:
         for number, area in enumerate(record["areas"], 1):
@@ -45,9 +47,25 @@ def region_files(data):
             bgc.features = [SeqFeature(loc, type="region", qualifiers={
                 "region_number": [str(number)], "contig_edge": ["False"], "product": ["NRPS"]}),
                 SeqFeature(loc, type="protocluster"),
-                SeqFeature(loc, type="CDS", qualifiers={"translation": ["M" * (len(sequence) // 3)]})]
+                SeqFeature(loc, type="CDS", qualifiers={
+                    "locus_tag": ["gene_1"], "gene_kind": ["biosynthetic"],
+                    "gene_functions": ["biosynthetic (rule-based-clusters) NRPS: Condensation"
+                                       " (Score: 160.0; E-value: 1e-50)"],
+                    "translation": ["M" * (len(sequence) // 3)]})]
+            for index, kind, left, right in candidates:
+                span = SimpleLocation(left, right, strand=1)
+                bgc.features.extend([
+                    SeqFeature(span, type="cand_cluster", qualifiers={
+                        "candidate_cluster_number": [str(index)], "kind": [kind], "product": ["NRPS"]}),
+                    SeqFeature(span, type="protocluster", qualifiers={
+                        "protocluster_number": [str(index)], "product": ["NRPS"]}),
+                    SeqFeature(SimpleLocation(left, left + (right - left) // 3 * 3, strand=1),
+                               type="CDS", qualifiers={"locus_tag": [f"cand{index}"],
+                                                       "translation": ["M" * ((right - left) // 3)]})])
             handle = StringIO()
-            SeqIO.write(bgc, handle, "genbank")
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", BiopythonWarning)
+                SeqIO.write(bgc, handle, "genbank")
             files[f"{record['id']}.region{number:03d}.gbk"] = handle.getvalue()
     return files
 
@@ -114,6 +132,44 @@ class StageTwoTests(unittest.TestCase):
         self.assertEqual(len(region["bgc_checksum"]), 64)
         self.assertEqual(set(evidence), {"regions", "gcf_matches", "issues", "provenance"})
         self.assertEqual(evidence, self.parse())
+
+    def test_chemistry_is_citable_per_gene_and_marks_where_each_value_came_from(self):
+        """Task 8: an analog is one domain's residue or one gene's function, not a region string."""
+        self.data["records"][0]["modules"]["antismash.modules.nrps_pks"] = {
+            "region_predictions": {"1": [{"smiles": "CC", "polymer": "(Ala)", "ordering": ["gene_1"]}]},
+            "domain_predictions": {"nrpspksdomains_gene_1_AMP-binding.1": {"method": "raw"},
+                                   "nrpspksdomains_gene_1_PKS_AT.1": {"method": "raw"},
+                                   "nrpspksdomains_gene_1_PCP.1": {"method": "raw"}},
+            "consensus": {"nrpspksdomains_gene_1_AMP-binding.1": "ala",
+                          "nrpspksdomains_gene_1_PKS_AT.1": ""},
+            "consensus_transat": {"nrpspksdomains_gene_1_PKS_AT.1": "mal"},
+        }
+        facts = self.parse()["regions"][0]["annotations"]["chemistry"]
+        substrates = [fact for fact in facts if fact["kind"] == "substrate"]
+        self.assertEqual([(fact["gene"], fact["label"], fact["value"], fact["source"], fact["evidence"])
+                          for fact in substrates],
+                         [("gene_1", "AMP-binding.1", "ala", "consensus", "model_call"),
+                          ("gene_1", "PKS_AT.1", None, "consensus", "unknown"),
+                          ("gene_1", "PKS_AT.1", "mal", "trans_at_consensus", "model_call")])
+        self.assertEqual({fact["position"] for fact in substrates}, {0})
+        # A carrier domain selects no substrate, so it contributes no substrate fact at all.
+        self.assertNotIn("PCP.1", [fact["label"] for fact in substrates])
+        function = next(fact for fact in facts if fact["kind"] == "gene_function")
+        self.assertEqual(function["label"], "biosynthetic NRPS: Condensation")  # Score stripped.
+        self.assertIn("Score: 160.0", function["value"])
+        self.assertEqual([(fact["label"], fact["value"], fact["evidence"]) for fact in facts
+                          if fact["kind"] == "scaffold"],
+                         [("polymer", "(Ala)", "model_call"), ("smiles", "CC", "model_call")])
+        # The same calls, now paired with a characterised MIBiG cluster gene by KnownClusterBlast.
+        self.data["records"][0]["modules"]["antismash.modules.clusterblast"] = {"knowncluster": {
+            "data_version": "4.0", "results": [{"region_number": 1, "ranking": [
+                [{"accession": "BGC0000001"},
+                 {"similarity": 90, "pairings": [["gene_1", 0, {"name": "reference_gene"}]]}]]}]}}
+        paired = self.parse()["regions"][0]["annotations"]["chemistry"]
+        self.assertEqual({fact["evidence"] for fact in paired if fact["gene"] == "gene_1" and fact["value"]},
+                         {"characterised_homolog"})
+        self.assertEqual({fact["evidence"] for fact in paired if fact["gene"] is None},
+                         {"model_call"})  # A predicted scaffold is a model call either way.
 
     def test_region_id_tracks_detection_settings(self):
         first = self.parse()["regions"][0]["region_id"]
@@ -185,7 +241,7 @@ class StageTwoTests(unittest.TestCase):
             with patch("npkey.antismash.get", side_effect=self.reads()):
                 evidence = run_antismash(self.genome, self.output)
         self.assertEqual(post.call_count, 1)
-        self.assertEqual(post.call_args.kwargs["data"]["knownclusterblast"], "false")
+        self.assertEqual(post.call_args.kwargs["data"]["knownclusterblast"], "true")
         with patch("npkey.antismash.requests.post") as post, patch("npkey.antismash.get") as get_mock:
             self.assertEqual(run_antismash(self.genome, self.output), evidence)
         post.assert_not_called()

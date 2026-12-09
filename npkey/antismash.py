@@ -14,18 +14,23 @@ from .io_utils import checksum, get, write_json
 
 BASE_URL = "https://antismash.secondarymetabolites.org"
 SETTINGS = {"jobtype": "antismash8", "taxon": "bacteria", "genefinder": "none",
-            "hmmdetection_strictness": "relaxed", "knownclusterblast": "false"}
+            "hmmdetection_strictness": "relaxed", "knownclusterblast": "true"}
 
 
-def run_antismash(genome, output_dir, saved_results=None, *, poll_interval=30, timeout=3600):
+def run_antismash(genome, output_dir, saved_results=None, *, poll_interval=30, timeout=3600,
+                  private_genome=False):
     if poll_interval <= 0 or timeout < 0:
         raise ValueError("poll_interval must be positive and timeout non-negative.")
-    run_dir = Path(output_dir).resolve() / "antismash" / genome["checksum"]
+    run_dir = Path(output_dir).expanduser().resolve() / "antismash" / genome["checksum"]
     run_dir.mkdir(parents=True, exist_ok=True)
     job = {}
     if saved_results is not None:
         results_dir = Path(saved_results).expanduser().resolve()
     else:
+        # The one place the genome leaves this machine, so the one place the promise is kept.
+        if private_genome:
+            raise ValueError("private_genome forbids sending the genome to the public antiSMASH "
+                             "service; pass saved_results from your own antiSMASH run.")
         checkpoint = run_dir / "job.json"
         if not checkpoint.exists():
             _submit(genome, checkpoint)
@@ -52,7 +57,9 @@ def run_antismash(genome, output_dir, saved_results=None, *, poll_interval=30, t
                 raise TimeoutError(f"Job {job['job_id']} still running; call again to resume.")
             time.sleep(min(poll_interval, remaining))
     evidence = parse_results(results_dir, genome)
-    evidence["provenance"].update(job_id=job.get("job_id"), submission_parameters=job.get("parameters"))
+    evidence["provenance"].update(job_id=job.get("job_id"), submission_parameters=job.get("parameters"),
+                                  private_genome=bool(private_genome),
+                                  genome_left_this_machine=job.get("job_id") is not None)
     write_json(run_dir / "evidence.json", evidence)
     return evidence
 

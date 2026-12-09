@@ -1,19 +1,31 @@
 """Stage 3: query BGCs against a frozen MIBiG-derived BiG-SLiCE reference."""
 
-import hashlib
 import json
-import math
 from pathlib import Path
 import shutil
-from tempfile import TemporaryDirectory
-from .io_utils import checksum, execute, rows, write_json
+from .bigslice_results import domain_names, read_matches
+from .comparison_units import SCHEMA, UNITS, prepare_units
+from .io_utils import (checksum, digest, finite_number, record_issue, whole_number,
+                       write_json)
+from .measures import SUMMARY_METRICS, read_primary_axes
+from .reference_selftest import query_reference, self_retrieval_status
 
+# How many nearest families each unit keeps a distance to. The engine scores every centroid
+# whichever number this is, so a rank costs one ledger row and one evidence entry, not compute,
+# and three numbers are too few to say where a unit sits.
+RANKS = 10
 
-def assign_gcfs(evidence, reference_dir, output_dir, *, cutoff=None, ranks=3, executable="bigslice"):
+def assign_gcfs(evidence, reference_dir, output_dir, *, cutoff=None, ranks=RANKS, unit="region",
+                executable="bigslice"):
     reference = Path(reference_dir).expanduser().resolve()
     model = json.loads((reference / "reference.json").read_text(encoding="utf-8"))
-    cutoff = model["threshold"] if cutoff is None else cutoff
-    if not math.isfinite(cutoff) or cutoff < 0 or not isinstance(ranks, int) or ranks < 1:
+    if unit not in UNITS:
+        raise ValueError(f"Comparison unit must be one of {UNITS}.")
+    verification = self_retrieval_status(model)
+    calibration = calibration_of(model)
+    if cutoff is None:
+        cutoff = calibration["floor"] if calibration else model["threshold"]
+    if not finite_number(cutoff, minimum=0) or not whole_number(ranks, minimum=1):
         raise ValueError("Use a finite non-negative cutoff and a positive integer ranks.")
     source_db = reference / "engine/result/data.db"
     if checksum(source_db) != model["model_id"]:
@@ -28,69 +40,145 @@ def assign_gcfs(evidence, reference_dir, output_dir, *, cutoff=None, ranks=3, ex
     for region in regions:
         if checksum(region["bgc_path"]) != region["bgc_checksum"]:
             raise ValueError(f"BGC file changed: {region['bgc_path']}")
-    inputs = [(region["region_id"], region["bgc_checksum"]) for region in regions]
-    identity = [model["model_id"], cutoff, ranks, sorted(inputs)]
-    query_id = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-    work = Path(output_dir).expanduser().resolve() / "gcf" / query_id
+    root = Path(output_dir).expanduser().resolve() / "gcf"
+    (root / "units").mkdir(parents=True, exist_ok=True)
+    units = [one for region in regions for one in prepare_units(region, root / "units")]
+    candidates = [one for one in units if one["scope"] != "region"]
+    inputs = [(one["unit_id"], one["checksum"]) for one in units]
+    identity = [model["model_id"], cutoff, ranks, SCHEMA, sorted(inputs)]
+    query_id = digest(identity)
+    work = root / query_id
     work.mkdir(parents=True, exist_ok=True)
     query_db = work / "query.db"
-    if regions and not query_db.exists():
-        execute([executable, "--version"], work / "version.txt")
-        if (work / "version.txt").read_text().strip() != model["engine_version"]:
-            raise ValueError("BiG-SLiCE version/HMM setup differs from the reference build.")
-        with TemporaryDirectory(prefix="query-", dir=work) as temporary:
-            stage = Path(temporary)
-            (stage / "engine/result/cache").mkdir(parents=True)
-            (stage / "input").mkdir()
-            shutil.copyfile(source_db, stage / "engine/result/data.db")
-            shutil.copyfile(source_cache, stage / "engine/result/cache" / model["cache_file"])
-            for region in regions:
-                target = stage / "input" / f"{region['region_id']}.region001.gbk"
-                shutil.copyfile(region["bgc_path"], target)
-            execute([executable, "--query", stage / "input", "--query_name", "query",
-                     "--run_id", str(model["run_id"]), "--n_ranks", str(ranks), "-t", "1",
-                     "--program_db_folder", model["hmm_dir"], stage / "engine"], work / "query.log")
-            report = rows(stage / "engine/reports/reports.db",
-                          "SELECT id FROM reports WHERE type='query' AND name='query'")
-            if len(report) != 1:
-                raise ValueError("Expected one completed BiG-SLiCE query report.")
-            raw = stage / f"engine/reports/{report[0]['id']}/data.db"
-            _read_matches(raw, regions, model, cutoff)
+    domains = domain_names(reference, evidence)
+    matches = []
+    if units and not query_db.exists():
+        staged = {one["unit_id"]: one["path"] for one in units}
+        with query_reference(reference, model, work, staged, name="query", ranks=ranks,
+                             executable=executable) as raw:
+            # Validate before committing: a cached query.db must never hold unchecked results.
+            # `query.db` is a byte copy of `raw`, so reading it again would give these same
+            # matches; the result is kept rather than the file re-read.
+            matches = read_matches(raw, regions, model, cutoff, units=candidates,
+                                   domains=domains)
             shutil.copyfile(raw, work / "query.tmp")
-            (work / "query.tmp").replace(query_db)
-    evidence["gcf_matches"] = _read_matches(query_db, regions, model, cutoff) if regions else []
-    evidence["provenance"]["gcf"] = dict(model, cutoff=cutoff, ranks=ranks,
-                                         query_db=str(query_db) if regions else None)
+        (work / "query.tmp").replace(query_db)
+    elif units:
+        matches = read_matches(query_db, regions, model, cutoff, units=candidates,
+                               domains=domains)
+    evidence["gcf_matches"] = matches
+    nearest = {hit["region_id"]: hit for hit in matches if hit["rank"] == 1}
+    for region in regions:
+        region["comparison_units"] = [one for one in candidates
+                                      if one["region_id"] == region["region_id"]]
+        _decide(region, nearest.get(region["region_id"]), unit, calibration)
+    # The two primary measures are read together here: after the distance has been decided on
+    # its own terms, and before anything downstream sees either. `_decide` above does not read
+    # the KnownClusterBlast axis, so promoting that axis cannot disturb the measurement.
+    agreement = read_primary_axes(evidence, cutoff)
+    evidence["provenance"]["gcf"] = dict(
+        model, cutoff=cutoff, ranks=ranks, comparison_unit=unit,
+        calibration_status="calibrated" if calibration else "uncalibrated",
+        self_retrieval_status=verification, primary_measures_agreement=agreement,
+        metrics=SUMMARY_METRICS, query_db=str(query_db) if units else None)
+    _report(evidence, model, reference, cutoff, calibration, verification)
     write_json(work / "evidence.json", evidence)
     return evidence
 
 
-def _read_matches(query_db, regions, model, cutoff):
-    queries = rows(query_db, "SELECT b.id, b.orig_filename, EXISTS(SELECT 1 FROM bgc_features f "
-                   "WHERE f.bgc_id=b.id AND f.value>0) AS has_features FROM bgc b")
-    mapping = {q["id"]: q["orig_filename"].split(".region")[0] for q in queries}
-    by_id = {region["region_id"]: region for region in regions}
-    if len(queries) != len(regions) or set(mapping.values()) != set(by_id):
-        raise ValueError("BiG-SLiCE did not return every input BGC exactly once.")
-    featured = {q["id"] for q in queries if q["has_features"]}
-    for region in regions:
-        region.update(gcf_id=None, gcf_status="unassigned")
-    matches = []
-    first_hits = set()
-    for hit in rows(query_db, "SELECT * FROM gcf_membership ORDER BY bgc_id, rank"):
-        region_id = mapping[hit["bgc_id"]]
-        family, distance = str(hit["gcf_id"]), hit["membership_value"]
-        if family not in model["families"] or not math.isfinite(distance) or distance < 0:
-            raise ValueError("Invalid GCF identifier or distance in BiG-SLiCE output.")
-        accepted = hit["bgc_id"] in featured and distance <= cutoff
-        if hit["rank"] == 0:
-            first_hits.add(region_id)
-            status = "assigned" if accepted else "unassigned"
-            if hit["bgc_id"] not in featured:
-                status = "no_features"
-            by_id[region_id].update(gcf_id=hit["gcf_id"] if accepted else None, gcf_status=status)
-        matches.append({"region_id": region_id, "gcf_id": hit["gcf_id"], "rank": hit["rank"] + 1,
-                        "distance": distance, "within_cutoff": accepted})
-    if first_hits != set(by_id):
-        raise ValueError("Missing nearest-family results in BiG-SLiCE output.")
-    return sorted(matches, key=lambda hit: (hit["region_id"], hit["rank"]))
+def _report(evidence, model, reference, cutoff, calibration, verification):
+    """Say what the measurement does not support. Decides nothing and is read by nothing here.
+
+    Separated from `assign_gcfs` because none of it feeds anything above: the measurement is
+    finished by the time this runs, and a reader looking for what decides an assignment was
+    reading thirty lines that decide none of it.
+    """
+    regions = evidence["regions"]
+    # Whether the reference can retrieve its own members is reported, never enforced: a run
+    # must not be blocked by a check the operator has not had the chance to make yet.
+    record_issue(evidence, "reference_self_retrieval_unverified",
+                 None if verification == "passed" else
+                 {"reference": str(reference), "status": verification,
+                  "detail": "Distances are unverified against the reference's own members."})
+    # A centroid can sit within the cutoff while none of its MIBiG records met the build
+    # threshold. The assignment is real; there is simply no documented chemistry to transfer.
+    bare = sorted(region["region_id"] for region in regions if region["gcf_status"] == "assigned"
+                  and not model["families"][str(region["gcf_id"])])
+    record_issue(evidence, "assigned_family_has_no_reference_members",
+                 {"region_ids": bare, "reference_compounds_available": False} if bare else None)
+    # The build threshold was measured clustering the reference against itself, so carried
+    # across to query-against-reference it is an assumption rather than a decision.
+    record_issue(evidence, "reference_not_calibrated",
+                 None if calibration else {"reference": str(reference), "cutoff": cutoff,
+                                           "accept_reject_is_advisory": True})
+    # A nearest-neighbour query always returns a nearest item, so above the measured null
+    # distribution's low tail that item is noise reported as a hit.
+    noise = sorted(region["region_id"] for region in regions
+                   if region["gcf_nearest"]["decision"] == "no_usable_nearest_family")
+    record_issue(evidence, "nearest_family_above_noise_floor",
+                 {"region_ids": noise, "noise_floor": calibration["noise_floor"]} if noise else None)
+    # What destabilises a distance is a sparse feature vector, so the gate is the measured count
+    # below which correct and unrelated distances stop separating, never a class label for it.
+    sparse = sorted(region["region_id"] for region in regions if calibration
+                    and region["gcf_nearest"]["decision"] == "uncalibrated")
+    record_issue(evidence, "domain_features_below_calibrated_floor",
+                 {"region_ids": sparse, "minimum_domain_features":
+                  calibration["minimum_domain_features"]} if sparse else None)
+
+
+def calibration_of(model):
+    """The recorded calibration, or None. An uncalibrated reference may still be queried."""
+    calibration = model.get("calibration")
+    if calibration is None:
+        return None
+    if not isinstance(calibration, dict):
+        raise ValueError("Reference calibration must be an object or absent.")
+    floor, noise = calibration.get("floor"), calibration.get("noise_floor")
+    if not finite_number(floor, minimum=0) or not finite_number(noise) or floor > noise:
+        raise ValueError("Reference calibration needs a finite floor at or below its noise floor.")
+    features = calibration.get("minimum_domain_features")
+    if features is not None and not whole_number(features):
+        raise ValueError("Reference calibration's minimum_domain_features counts domains.")
+    return calibration
+
+
+def _decide(region, hit, unit, calibration):
+    """Record which unit the region's flag came from and what the measurement supports."""
+    chosen = region["comparison_units"] if unit == "candidate_cluster" else []
+    source = region
+    if chosen:
+        # A slice can carry no biosynthetic domain at all; it must not shadow one that does.
+        source = min(chosen, key=lambda one: (one["gcf_status"] == "no_features",
+                                              one["matches"][0]["distance"], one["unit_id"]))
+        region.update(gcf_id=source["gcf_id"], gcf_status=source["gcf_status"])
+        hit = dict(source["matches"][0], unit_id=source["unit_id"])
+    elif hit is not None:
+        hit = dict(hit, unit_id=region["region_id"])
+    if source["gcf_status"] == "no_features":
+        decision = "no_features"
+    elif hit is None:
+        decision = "no_result"
+    elif calibration is None:
+        decision = "uncalibrated"
+    elif hit["distance"] > calibration["noise_floor"]:
+        decision = "no_usable_nearest_family"
+    elif _sparse(source, calibration):
+        decision = "uncalibrated"
+    else:
+        decision = "within_cutoff" if hit["within_cutoff"] else "outside_cutoff"
+    # gcf_id stays a yes/no: within the cutoff in use, or absent. What it does not carry is the
+    # footing that yes rests on, so `decision` travels beside it everywhere the claim goes —
+    # into the ledger row and onto the compound link — rather than living only in the CSV.
+    region["gcf_nearest"] = {
+        "unit_id": None if hit is None else hit["unit_id"],
+        "scope": "candidate_cluster" if chosen else "region",
+        "nearest_gcf_id": None if hit is None else hit["gcf_id"],
+        "distance": None if hit is None else hit["distance"],
+        "domain_features": source["domain_features"],
+        "within_cutoff": None if hit is None else hit["within_cutoff"], "decision": decision}
+
+
+def _sparse(source, calibration):
+    """Below the measured feature count, a distance is not a confident accept or reject."""
+    floor = calibration.get("minimum_domain_features")
+    return bool(floor) and source["domain_features"] < floor
