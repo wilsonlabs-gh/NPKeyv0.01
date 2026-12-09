@@ -154,7 +154,7 @@ class HarnessTests(ReferenceFixture, unittest.TestCase):
         # The gating number is a feature count, measured where correct and unrelated separate.
         self.assertEqual(calibration["minimum_domain_features"], 2)
         write_calibration(self.reference, calibration)
-        result = self.assign(self.evidence())
+        result = self.assign(self.evidence(), cutoff=None)  # Let the reference supply it.
         self.assertEqual(result["provenance"]["gcf"]["cutoff"], 0.2)
         self.assertEqual(result["provenance"]["gcf"]["calibration_status"], "calibrated")
         self.assertEqual(result["regions"][0]["gcf_nearest"]["decision"], "within_cutoff")

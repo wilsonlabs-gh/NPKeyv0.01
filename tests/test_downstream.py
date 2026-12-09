@@ -575,11 +575,16 @@ class CollectionTests(unittest.TestCase):
         self.assertEqual(collection_report(self.ledger)["loci"], 1)
 
     def test_loci_the_curve_cannot_see_are_reported_beside_it(self):
-        """Most loci have no assigned family, so the count must sit next to the number."""
-        self.build([("run1", "isolate-a", [region("r1", family=None), region("r2", family=7)])])
+        """Most loci have no family at all, so the count must sit next to the number."""
+        neighbour = region("r3", family=5)
+        neighbour.update(gcf_id=None, gcf_status="unassigned")  # Nearest readable, never assigned.
+        self.build([("run1", "isolate-a",
+                     [region("r1", family=None), region("r2", family=7), neighbour])])
         families = collection_report(self.ledger)["reference_families"]
-        self.assertEqual(families["loci_with_no_assigned_family"], 1)
-        self.assertEqual(families["observed"], 1)
+        self.assertEqual(families["loci_with_no_family"], 1)
+        # An unassigned locus still counts towards its nearest family, and is counted apart.
+        self.assertEqual(families["loci_counted_by_nearest_family"], 1)
+        self.assertEqual(families["observed"], 2)
 
     def test_a_collection_with_no_bigscape_run_says_so_rather_than_inventing_families(self):
         self.build([("run1", "isolate-a", [region("r1", family=7)])])

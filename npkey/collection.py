@@ -12,10 +12,13 @@ than left for the reader to remember.
 
 **It counts reference families, not collection families.** Grouping this collection's own
 loci into families needs a within-collection clustering, which is BiG-SCAPE's job and is
-not built yet. Until it is, the only families that can be counted are the ones a locus was
-assigned to in the reference -- a minority of loci, because most cluster families have no
-characterised relative at all. The count of loci the curve cannot see is reported beside it
-so the curve is never mistaken for the whole picture.
+not built yet. Until it is, the only families that can be counted are reference ones -- a
+minority of loci, because most cluster families have no characterised relative at all. The
+count of loci the curve cannot see is reported beside it so the curve is never mistaken for
+the whole picture.
+
+A locus counts towards its assigned family, else its nearest where that distance is readable,
+counted again apart. Counting assignments alone tied the report to an unmeasured cutoff.
 
 **A family count is genetic diversity, not chemical space.** One published genus yields 305
 families against 31 chemically characterised compound families. Calling this chemical space
@@ -31,15 +34,16 @@ from pathlib import Path
 from .bigscape_results import families_by_genbank, read_bigscape
 from .diversity import PERMUTATIONS, summarise
 from .io_utils import ratio, rows, write_json
-from .measures import axes
+from .measures import axes, rests_on_a_distance
 from .ripp_peptides import candidate_masses
 
 # A reporting setting the operator can change, not a calibrated biology number.
 WIDESPREAD_MIN_ISOLATES = 3
 
 NOTES = [
-    "Families counted here are reference families, not families of this collection's own "
-    "loci. Loci with no assigned family are counted separately and are not in the curve.",
+    "Families counted here are reference families, not this collection's own. An unassigned "
+    "locus counts towards its nearest where that distance is readable -- a neighbour, never "
+    "an identification -- and loci with no family at all are not in the curve.",
     "A family count measures genetic biosynthetic diversity. It is not a measure of "
     "chemical space covered, and nothing here measures gaps.",
     "Redundancy is flagged, never collapsed. Near-identical isolates are not "
@@ -82,7 +86,8 @@ def collection_report(ledger, *, bigscape=None, widespread_min_isolates=WIDESPRE
                       permutations=permutations),
             # The loci the curve cannot see, reported beside it so it is never read as the
             # whole picture: most loci have no characterised relative to be assigned to.
-            loci_with_no_assigned_family=sum(1 for one in loci if one["family"] is None)),
+            loci_with_no_family=sum(1 for one in loci if one["family"] is None),
+            loci_counted_by_nearest_family=sum(one["family_is_neighbour"] for one in loci)),
         # This collection's own families, which no reference can answer. Present only when a
         # BiG-SCAPE run is given, because grouping these loci needs an all-pairs comparison.
         "collection_families": None if bigscape is None else _collection_families(
@@ -128,8 +133,15 @@ def _loci(ledger, cutoffs):
     for row in records:
         region = json.loads(row["details"])
         reading = axes(region, cutoffs.get(row["run_id"]))
+        # Assigned family first, else the nearest one where its distance is readable: a
+        # neighbour, never an identification, so it is counted again on its own line.
+        nearest = region.get("gcf_nearest") or {}
+        neighbour = (row["gcf_id"] is None and nearest.get("nearest_gcf_id") is not None
+                     and rests_on_a_distance(nearest.get("decision")))
+        family = nearest["nearest_gcf_id"] if neighbour else row["gcf_id"]
         seen[(row["isolate_id"], row["region_id"])] = {
-            "isolate_id": row["isolate_id"], "family": row["gcf_id"],
+            "isolate_id": row["isolate_id"], "family": family,
+            "family_is_neighbour": neighbour,
             "band": reading["gcf_distance_band"], "agreement": reading["agreement"],
             "contig_edge": region.get("contig_edge"), "classes": region.get("classes", []),
             "sequence_sha256": region.get("bgc_sequence_sha256"),

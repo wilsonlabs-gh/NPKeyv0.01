@@ -32,7 +32,7 @@ def domain_names(reference, evidence):
     return names
 
 
-def read_matches(query_db, regions, model, cutoff, units=(), domains=()):
+def read_matches(query_db, regions, model, cutoff, units=(), domains=(), assign=True):
     # The vector's length is how much evidence the distance rests on — a two-domain
     # lanthipeptide and a forty-domain NRPS produce distances of very different stability —
     # and its named axes say where the unit sits, which no single number can.
@@ -65,12 +65,18 @@ def read_matches(query_db, regions, model, cutoff, units=(), domains=()):
         if family not in model["families"] or not finite_number(distance, minimum=0):
             raise ValueError("Invalid GCF identifier or distance in BiG-SLiCE output.")
         accepted = hit["bgc_id"] in featured and distance <= cutoff
+        # `accepted` is the reading against the cutoff and is always reported; `claimed` is
+        # whether that reading is allowed to name a family. They separate because an
+        # uncalibrated reference still has a scale to band distances on, but a number never
+        # measured for this comparison must not transfer a reference family's chemistry onto
+        # a locus as fact. See `assign_gcfs`.
+        claimed = accepted and assign
         if hit["rank"] == 0:
             first_hits.add(name)
-            status = "assigned" if accepted else "unassigned"
+            status = "assigned" if claimed else "unassigned"
             if hit["bgc_id"] not in featured:
                 status = "no_features"
-            target.update(gcf_id=hit["gcf_id"] if accepted else None, gcf_status=status)
+            target.update(gcf_id=hit["gcf_id"] if claimed else None, gcf_status=status)
         entry = {"gcf_id": hit["gcf_id"], "rank": hit["rank"] + 1, "distance": distance,
                  "within_cutoff": accepted}
         if name in by_id:

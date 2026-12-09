@@ -161,15 +161,28 @@ class StageTwoTests(unittest.TestCase):
                           if fact["kind"] == "scaffold"],
                          [("polymer", "(Ala)", "model_call"), ("smiles", "CC", "model_call")])
         # The same calls, now paired with a characterised MIBiG cluster gene by KnownClusterBlast.
-        self.data["records"][0]["modules"]["antismash.modules.clusterblast"] = {"knowncluster": {
-            "data_version": "4.0", "results": [{"region_number": 1, "ranking": [
-                [{"accession": "BGC0000001"},
-                 {"similarity": 90, "pairings": [["gene_1", 0, {"name": "reference_gene"}]]}]]}]}}
-        paired = self.parse()["regions"][0]["annotations"]["chemistry"]
+        # A pairing is `[query, rank, subject]`: the query is one pipe-delimited descriptor
+        # carrying our locus tag, the subject is the reference cluster's own gene.
+        def with_pairings(pairings):
+            self.data["records"][0]["modules"]["antismash.modules.clusterblast"] = {"knowncluster": {
+                "data_version": "4.0", "results": [{"region_number": 1, "ranking": [
+                    [{"accession": "BGC0000001"},
+                     {"similarity": 90, "pairings": pairings}]]}]}}
+            return self.parse()["regions"][0]["annotations"]["chemistry"]
+
+        paired = with_pairings([["input|c1|1-900|+|gene_1|annotation", 0, {"name": "ref_gene"}]])
         self.assertEqual({fact["evidence"] for fact in paired if fact["gene"] == "gene_1" and fact["value"]},
                          {"characterised_homolog"})
         self.assertEqual({fact["evidence"] for fact in paired if fact["gene"] is None},
                          {"model_call"})  # A predicted scaffold is a model call either way.
+        # A reference entry curated from this organism carries locus tags that collide with
+        # ours. Reading the subject side credited a gene the pairing never names -- on 3 of 9
+        # B. subtilis 168 matches -- and recorded nothing for any other organism's entry.
+        subject_only = with_pairings([["input|c1|1-900|+|absent_gene|annotation", 0,
+                                       {"name": "gene_1", "locus_tag": "gene_1"}]])
+        self.assertEqual({fact["evidence"] for fact in subject_only
+                          if fact["gene"] == "gene_1" and fact["value"]},
+                         {"model_call"})
 
     def test_region_id_tracks_detection_settings(self):
         first = self.parse()["regions"][0]["region_id"]

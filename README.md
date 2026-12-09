@@ -127,9 +127,14 @@ diagnostic. Where resolution is poor, prefer the KnownClusterBlast evidence, whi
 gene content rather than domain counts; widening the global cutoff for one class is not the
 remedy.
 
-A reference with no recorded calibration may still be queried, but its accept/reject is
-marked `uncalibrated` and reported as `reference_not_calibrated` rather than presented as
-a decision.
+A reference with no recorded calibration may still be queried, but it assigns no families:
+every region reads `unassigned`, its nearest family and distance are reported in full, and
+the run raises `reference_not_calibrated`. The build threshold still bands those distances,
+because the disagreement with KnownClusterBlast is read off a band, but it is the line
+BiG-SLiCE drew clustering MIBiG against itself and nothing has measured it for
+query-against-reference. Naming a family is what transfers that family's documented
+compounds onto a locus, so that claim waits for a measurement. Pass `cutoff=` to take the
+decision yourself.
 
 ## Run a genome
 

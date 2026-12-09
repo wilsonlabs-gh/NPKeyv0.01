@@ -61,8 +61,13 @@ change. None of them alters anything.
 | **11** | optional | Add ARTS (what a cluster might attack) and BiG-SCAPE (which of your own clusters group together). |
 
 A first run on a new genome will normally report `uncalibrated` for every cluster and
-raise `reference_not_calibrated`. That is the expected state before Cell 6.1 has been
-run — the distances are real, the accept/reject is advisory, and the run is not broken.
+raise `reference_not_calibrated`. That is the expected state before Cell 6.1 has been run —
+the distances are real and the run is not broken. Until a reference is calibrated the
+distance names no family: every cluster reads `unassigned`, and its nearest family and
+distance are reported beside it. Read those together with KnownClusterBlast. On
+B. subtilis 168 all nine documented clusters fell outside the uncalibrated cutoff while the
+nearest family was the right one for seven of them, which is why the cutoff no longer
+decides. Passing `cutoff=` to `run_genome(...)` takes that decision yourself.
 
 ### 1. Get the project
 
@@ -904,7 +909,9 @@ families = report["reference_families"]
 print(f"\nknown families seen: {families['observed']}"
       f"  (in one isolate only: {families['singleton']},"
       f" in {families['widespread_min_isolates']}+ isolates: {families['widespread']})")
-print("clusters the count cannot see:", families["loci_with_no_assigned_family"])
+print("clusters the count cannot see:", families["loci_with_no_family"])
+print("  counted by nearest family, not assigned:",
+      families["loci_counted_by_nearest_family"])
 print("estimated families not yet seen:",
       round(families["chao2_estimated_total"] - families["observed"], 1))
 

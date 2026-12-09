@@ -188,6 +188,10 @@ class ReferenceFixture:
         Path(log).write_text(f"Synthetic {name}")
 
     def assign(self, evidence, **options):
+        # These references are uncalibrated, where a distance no longer names a family on
+        # its own. Tests whose subject is something else state the cutoff, which is what an
+        # operator does to keep the claim. `UncalibratedTests` covers the default.
+        options.setdefault("cutoff", 0.4)
         return assign_gcfs(evidence, self.reference, self.output, **options)
 
 
@@ -306,7 +310,7 @@ class GcfTests(ReferenceFixture, unittest.TestCase):
         self.assertEqual(result["provenance"]["gcf"]["ranks"], 2)
         first = deepcopy(result)
         with patch("npkey.reference_selftest.execute") as engine:
-            self.assertEqual(assign_gcfs(result, self.reference, self.output), first)
+            self.assertEqual(assign_gcfs(result, self.reference, self.output, cutoff=0.4), first)
         engine.assert_not_called()  # The cached query database is reused without re-running.
 
     def test_unassigned_and_no_features_keep_all_bgc_candidates(self):
@@ -336,7 +340,7 @@ class GcfTests(ReferenceFixture, unittest.TestCase):
         evidence = self.evidence()
         evidence["regions"] = []
         with patch("npkey.reference_selftest.execute") as engine:
-            result = assign_gcfs(evidence, self.reference, self.output)
+            result = assign_gcfs(evidence, self.reference, self.output, cutoff=0.4)
         engine.assert_not_called()
         self.assertEqual(result["gcf_matches"], [])
         self.assertIsNone(result["provenance"]["gcf"]["query_db"])
@@ -366,7 +370,7 @@ class GcfTests(ReferenceFixture, unittest.TestCase):
                 raise subprocess.CalledProcessError(1, command)
         with patch("npkey.reference_selftest.execute", side_effect=fail):
             with self.assertRaises(subprocess.CalledProcessError):
-                assign_gcfs(evidence, self.reference, self.output)
+                assign_gcfs(evidence, self.reference, self.output, cutoff=0.4)
         self.assertEqual(evidence, original)
         self.assertEqual(list(self.output.rglob("query.db")), [])
         self.assertTrue(list(self.output.glob("antismash/*/evidence.json")))
@@ -680,15 +684,44 @@ class GcfTests(ReferenceFixture, unittest.TestCase):
         self.build()
         self.manifest(calibration={"floor": 0.3, "noise_floor": 0.8, "per_class_support": {}})
         self.distances = [0.35, 0.9]
-        result = self.assign(self.evidence())
+        result = self.assign(self.evidence(), cutoff=None)  # Let the reference supply it.
         self.assertEqual(result["provenance"]["gcf"]["cutoff"], 0.3)
         self.assertEqual(result["provenance"]["gcf"]["calibration_status"], "calibrated")
         self.assertEqual(result["regions"][0]["gcf_nearest"]["decision"], "outside_cutoff")
         self.assertNotIn("reference_not_calibrated", [row["issue"] for row in result["issues"]])
         self.manifest(calibration={"floor": 0.4, "noise_floor": 0.8, "per_class_support": {}})
-        result = self.assign(self.evidence())
+        result = self.assign(self.evidence(), cutoff=None)
         self.assertEqual(result["provenance"]["gcf"]["cutoff"], 0.4)
         self.assertEqual(result["regions"][0]["gcf_nearest"]["decision"], "within_cutoff")
+
+    def test_an_uncalibrated_reference_reports_a_distance_but_names_no_family(self):
+        """The build threshold bands a distance; on its own it no longer identifies a family.
+
+        It is the line BiG-SLiCE drew clustering MIBiG against itself. Carried across to
+        query-against-reference nothing has measured it, and naming a family is what
+        transfers that family's documented compounds onto a locus. On B. subtilis 168 all
+        nine documented clusters fell outside it while the nearest family was right for
+        seven, so the distance and the nearest family are still reported in full.
+        """
+        self.build()
+        self.distances = [0.2, 0.9]
+        result = assign_gcfs(self.evidence(), self.reference, self.output)
+        region = result["regions"][0]
+        self.assertEqual(region["gcf_status"], "unassigned")
+        self.assertIsNone(region["gcf_id"])
+        self.assertEqual(region["gcf_nearest"]["nearest_gcf_id"], 1)
+        self.assertEqual(region["gcf_nearest"]["distance"], 0.2)
+        self.assertEqual(region["gcf_nearest"]["decision"], "uncalibrated")
+        # Banding is untouched: the disagreement with KnownClusterBlast is read off it.
+        self.assertTrue(region["gcf_nearest"]["within_cutoff"])
+        self.assertFalse(result["provenance"]["gcf"]["assigns_families"])
+        issue = next(row for row in result["issues"]
+                     if row["issue"] == "reference_not_calibrated")
+        self.assertFalse(issue["families_assigned"])
+        # An operator who states a cutoff has taken that decision, and keeps the claim.
+        kept = self.assign(self.evidence(), cutoff=0.4)
+        self.assertEqual(kept["regions"][0]["gcf_status"], "assigned")
+        self.assertTrue(kept["provenance"]["gcf"]["assigns_families"])
 
     def test_an_unusable_calibration_is_refused_rather_than_ignored(self):
         self.build()

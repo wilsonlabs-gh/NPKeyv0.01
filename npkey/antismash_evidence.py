@@ -65,21 +65,23 @@ def _genes(bgc, scaffolds):
 
 
 def _paired(hits, genes):
-    """The genes KnownClusterBlast pairs with a gene in a characterised MIBiG cluster.
+    """Our own genes that KnownClusterBlast pairs with a gene in a characterised cluster.
 
-    Shape-tolerant deliberately: a pairing is nested query/subject data and the only part
-    needed here is which of our own gene names appear in it.
+    A pairing is `[query, rank, subject]`. `query` is one pipe-delimited string carrying our
+    locus tag among its fields -- `input|c7|2267345-2269463|-|BSU_21470|sublancin` -- and
+    `subject` is the reference cluster's own gene. Only the query side is read.
+
+    Walking the whole structure instead, as this did, compared our tags against the
+    *reference's* tags: an entry curated from the same organism credited genes the pairing
+    never mentioned, while every entry from a different organism recorded none at all. On
+    B. subtilis 168 that marked 3 of 9 perfect matches, and marked them on the wrong side.
     """
-    names, found, stack = set(genes), set(), [hit["pairings"] for hit in hits]
-    while stack:
-        item = stack.pop()
-        if isinstance(item, str):
-            if item in names:
-                found.add(item)
-        elif isinstance(item, dict):
-            stack.extend(item.values())
-        elif isinstance(item, (list, tuple)):
-            stack.extend(item)
+    names, found = set(genes), set()
+    for hit in hits:
+        for pairing in hit.get("pairings") or []:
+            query = pairing[0] if isinstance(pairing, (list, tuple)) and pairing else pairing
+            if isinstance(query, str):
+                found.update(names.intersection(query.split("|")))
     return found
 
 

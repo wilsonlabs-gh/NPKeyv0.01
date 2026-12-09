@@ -23,6 +23,15 @@ def assign_gcfs(evidence, reference_dir, output_dir, *, cutoff=None, ranks=RANKS
         raise ValueError(f"Comparison unit must be one of {UNITS}.")
     verification = self_retrieval_status(model)
     calibration = calibration_of(model)
+    # Whether a distance may *name* a family, as against merely being reported. The
+    # reference's build threshold is the line BiG-SLiCE drew clustering MIBiG against
+    # itself; carried across to query-against-reference it has never been measured, and on
+    # B. subtilis 168 all nine documented clusters fell outside it while the nearest family
+    # was right for seven. It still bands distances, because a band needs a landmark and the
+    # distance/KnownClusterBlast disagreement is read off one. It no longer claims a family,
+    # because that claim is what transfers the family's documented compounds onto a locus.
+    # An operator who sets a cutoff explicitly has made that choice and keeps the claim.
+    assign = cutoff is not None or calibration is not None
     if cutoff is None:
         cutoff = calibration["floor"] if calibration else model["threshold"]
     if not finite_number(cutoff, minimum=0) or not whole_number(ranks, minimum=1):
@@ -60,12 +69,12 @@ def assign_gcfs(evidence, reference_dir, output_dir, *, cutoff=None, ranks=RANKS
             # `query.db` is a byte copy of `raw`, so reading it again would give these same
             # matches; the result is kept rather than the file re-read.
             matches = read_matches(raw, regions, model, cutoff, units=candidates,
-                                   domains=domains)
+                                   domains=domains, assign=assign)
             shutil.copyfile(raw, work / "query.tmp")
         (work / "query.tmp").replace(query_db)
     elif units:
         matches = read_matches(query_db, regions, model, cutoff, units=candidates,
-                               domains=domains)
+                               domains=domains, assign=assign)
     evidence["gcf_matches"] = matches
     nearest = {hit["region_id"]: hit for hit in matches if hit["rank"] == 1}
     for region in regions:
@@ -79,14 +88,15 @@ def assign_gcfs(evidence, reference_dir, output_dir, *, cutoff=None, ranks=RANKS
     evidence["provenance"]["gcf"] = dict(
         model, cutoff=cutoff, ranks=ranks, comparison_unit=unit,
         calibration_status="calibrated" if calibration else "uncalibrated",
+        assigns_families=assign,
         self_retrieval_status=verification, primary_measures_agreement=agreement,
         metrics=SUMMARY_METRICS, query_db=str(query_db) if units else None)
-    _report(evidence, model, reference, cutoff, calibration, verification)
+    _report(evidence, model, reference, cutoff, calibration, verification, assign)
     write_json(work / "evidence.json", evidence)
     return evidence
 
 
-def _report(evidence, model, reference, cutoff, calibration, verification):
+def _report(evidence, model, reference, cutoff, calibration, verification, assign=True):
     """Say what the measurement does not support. Decides nothing and is read by nothing here.
 
     Separated from `assign_gcfs` because none of it feeds anything above: the measurement is
@@ -110,7 +120,12 @@ def _report(evidence, model, reference, cutoff, calibration, verification):
     # across to query-against-reference it is an assumption rather than a decision.
     record_issue(evidence, "reference_not_calibrated",
                  None if calibration else {"reference": str(reference), "cutoff": cutoff,
-                                           "accept_reject_is_advisory": True})
+                                           "accept_reject_is_advisory": True,
+                                           "families_assigned": assign,
+                                           "detail": "Distances and nearest families are "
+                                                     "reported; the cutoff bands them but "
+                                                     "names no family until calibration "
+                                                     "measures one."})
     # A nearest-neighbour query always returns a nearest item, so above the measured null
     # distribution's low tail that item is noise reported as a hit.
     noise = sorted(region["region_id"] for region in regions
